@@ -4,35 +4,58 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from geometry import local_geometry, select_targets, standardize
-from models import FunctionStructuredCVAE, FunctionalSurrogate, geometry_loss, kl_normal
+from geometry import training_references, select_targets, standardize
+from models import (FunctionStructuredCVAE, FunctionalSurrogate, LatentProposal,
+                    NeuralFunctionalFrame, geometry_loss, kl_normal, projector_loss)
 
 
-def train(model, objective, n, seed, epochs, patience, lr):
-    device = next(model.parameters()).device
-    monitor = torch.as_tensor(np.random.default_rng(seed).permutation(n)[:4096], device=device)
+def train(model, objective, rows, epochs, batch_size, lr, monitor=None, patience=None):
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-5)
     best = float("inf")
     for epoch in range(epochs):
         model.train()
-        for rows in torch.randperm(n, device=device).split(1024):
+        order = rows[torch.randperm(len(rows), device=rows.device)]
+        losses = []
+        for batch in order.split(batch_size):
             optimizer.zero_grad(set_to_none=True)
-            loss = objective(rows)
+            loss = objective(batch)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
+            limit = 0.5 if monitor is None else 5.0
+            torch.nn.utils.clip_grad_norm_(model.parameters(), limit, error_if_nonfinite=True)
             optimizer.step()
+            losses.append(loss.detach())
         model.eval()
         with torch.no_grad():
-            value = objective(monitor).item()
+            value = (torch.stack(losses).mean() if monitor is None else objective(monitor)).item()
         if not np.isfinite(value):
             raise FloatingPointError("Non-finite monitoring loss")
         if value < best:
             best, best_epoch = value, epoch
             state = deepcopy(model.state_dict())
-        elif epoch - best_epoch >= patience:
+        elif patience is not None and epoch - best_epoch >= patience:
             break
     model.load_state_dict(state)
     model.requires_grad_(False)
+
+
+def learn_geometry(c, x, z, neighbors, references, epochs):
+    frame = NeuralFunctionalFrame(c.size(1), x.size(1)).to(x.device)
+    anchors = torch.cat((c, x, z), dim=1)
+
+    def predict(rows):
+        other = neighbors[rows]
+        return frame(anchors[rows], x[other] - x[rows, None], z[other] - z[rows, None])
+
+    def objective(rows):
+        bp, bc = predict(rows)
+        return projector_loss(bp, references[0][rows]) + projector_loss(bc, references[1][rows])
+
+    order = torch.randperm(len(x), device=x.device)
+    cut = int(0.9 * len(x))
+    train(frame, objective, order[:cut], epochs, 512, 8e-4, order[cut:])
+    with torch.no_grad():
+        batches = torch.arange(len(x), device=x.device).split(512)
+        return tuple(torch.cat(parts) for parts in zip(*(predict(rows) for rows in batches)))
 
 
 def generator_loss(model, surrogate, c, x, z, bp, bc, partner, rows):
@@ -57,45 +80,58 @@ def generator_loss(model, surrogate, c, x, z, bp, bc, partner, rows):
             + 0.2 * (geometry + neighbor) - 0.01 * diversity)
 
 
+def propose(proposal, model, surrogate, c, z, bp, bc, fixed):
+    latent = proposal(torch.cat((c, z), dim=1))
+    batch, count, _ = latent.shape
+    condition = c.repeat_interleave(count, dim=0)
+    target = z.repeat_interleave(count, dim=0)
+    zp, zc = latent.flatten(0, 1).split((8, 4), dim=1)
+    designs = model.decode(condition, target, zp, zc,
+                           bp.repeat_interleave(count, dim=0), bc.repeat_interleave(count, dim=0))
+    if fixed:
+        designs = designs.clone()
+    for column, value in fixed.items():
+        designs[:, column] = value
+    prediction, logits = surrogate(torch.cat((condition, designs), dim=1))
+    distance = torch.linalg.vector_norm(prediction - target, dim=1)
+    return (designs.view(batch, count, -1), distance.view(batch, count),
+            logits.view(batch, count), prediction.mean(1).view(batch, count), latent)
+
+
+def proposal_loss(distance, logits, latent):
+    match = -0.05 * torch.logsumexp(-distance / 0.05, dim=1)
+    feasibility = F.softplus(-logits).min(dim=1).values
+    similarity = torch.exp(-torch.cdist(latent, latent)).mean()
+    return (match + 0.25 * feasibility).mean() + 0.01 * similarity
+
+
 @torch.no_grad()
-def generate(model, surrogate, c, z, bp, bc, targets, fixed, seed):
-    rng = np.random.default_rng(seed)
-    results = []
-    for i in targets:
-        condition = c[i].expand(64, -1)
-        target = z[i].expand(64, -1)
-        zp = c.new_tensor(rng.normal(0, 1, (64, model.preserve_latent)))
-        zc = c.new_tensor(rng.normal(0, 0.1, (64, model.changing_latent)))
-        candidates = model.decode(condition, target, zp, zc,
-                                  bp[i].expand(64, -1, -1), bc[i].expand(64, -1, -1))
-        for column, value in fixed.items():
-            candidates[:, column] = value
-        prediction, logits = surrogate(torch.cat((condition, candidates), dim=1))
-        probability = logits.sigmoid()
-        distance = torch.linalg.vector_norm(prediction - target, dim=1)
-        score = distance + 2 * (1 - probability) + 0.1 * prediction.mean(1)
-        best = score.argmin()
-        results.append(torch.cat((candidates[best], torch.stack(
-            (score[best], distance[best], probability[best])))))
-    output = torch.stack(results).cpu().numpy()
-    return dict(target_indices=targets, designs=output[:, :-3], scores=output[:, -3],
-                distances=output[:, -2], probabilities=output[:, -1])
+def generate(proposal, model, surrogate, c, z, bp, bc, targets, fixed):
+    designs, distance, logits, quality, _ = propose(
+        proposal, model, surrogate, c[targets], z[targets], bp[targets], bc[targets], fixed)
+    probability = logits.sigmoid()
+    score = distance + 2 * (1 - probability) + 0.1 * quality
+    best = (torch.arange(len(targets), device=c.device), score.argmin(dim=1))
+    return dict(target_indices=targets, designs=designs[best].cpu().numpy(),
+                scores=score[best].cpu().numpy(), distances=distance[best].cpu().numpy(),
+                probabilities=probability[best].cpu().numpy())
 
 
 def run(conditions, designs, responses, feasible, *, fixed=None, seed=0,
-        device="cpu", surrogate_epochs=40, generator_epochs=80):
+        device="cpu", frame_epochs=30, surrogate_epochs=100, generator_epochs=100,
+        proposal_epochs=15):
     c, x, y, labels = [np.asarray(a, dtype=np.float64)
                        for a in (conditions, designs, responses, feasible)]
     if c.ndim != 2 or x.ndim != 2 or not c.shape[1] or not x.shape[1]:
         raise ValueError("Conditions and designs must be nonempty matrices")
     n = len(c)
-    if n < 4 or len(x) != n or y.shape != (n, 6) or labels.shape != (n,):
-        raise ValueError("Expected aligned arrays (N,C), (N,D), (N,6), (N,) with N >= 4")
+    if n < 33 or x.shape[1] < 11 or len(x) != n or y.shape != (n, 6) or labels.shape != (n,):
+        raise ValueError("Expected aligned arrays (N,C), (N,D), (N,6), (N,) with N >= 33 and D >= 11")
     if not all(np.isfinite(a).all() for a in (c, x, y, labels)):
         raise ValueError("Inputs must be finite")
     if min(c.min(), x.min(), y.min()) < 0 or max(c.max(), x.max()) > 1:
         raise ValueError("Expected unit-scaled inputs and nonnegative responses")
-    if not np.isin(labels, [0, 1]).all() or min(surrogate_epochs, generator_epochs) < 1:
+    if not np.isin(labels, [0, 1]).all() or min(frame_epochs, surrogate_epochs, generator_epochs, proposal_epochs) < 1:
         raise ValueError("Expected binary labels and positive epoch counts")
     fixed = {} if fixed is None else fixed
     for column, value in fixed.items():
@@ -103,11 +139,15 @@ def run(conditions, designs, responses, feasible, *, fixed=None, seed=0,
             raise ValueError("Invalid fixed design coordinate")
     z = standardize(y)
     targets = select_targets(z, y[:, -1], labels)
-    bp, bc, partner = local_geometry(x.astype(np.float32), z)
-    partner = torch.as_tensor(partner, device=device)
-    c, x, z, labels, bp, bc = [torch.as_tensor(a, dtype=torch.float32, device=device)
-                               for a in (c, x, z, labels, bp, bc)]
+    ref_p, ref_c, indices = training_references(x.astype(np.float32), z)
+    neighbors = torch.as_tensor(indices, device=device)
+    c, x, z, labels, ref_p, ref_c = [torch.as_tensor(a, dtype=torch.float32, device=device)
+                                   for a in (c, x, z, labels, ref_p, ref_c)]
     torch.manual_seed(seed)
+    bp, bc = learn_geometry(c, x, z, neighbors, (ref_p, ref_c), frame_epochs)
+    del ref_p, ref_c
+    partner = neighbors[:, 0]
+    rows = torch.arange(n, device=device)
     surrogate = FunctionalSurrogate(c.shape[1] + x.shape[1]).to(device)
     inputs = torch.cat((c, x), dim=1)
 
@@ -116,11 +156,21 @@ def run(conditions, designs, responses, feasible, *, fixed=None, seed=0,
         return (F.smooth_l1_loss(prediction, z[rows])
                 + F.binary_cross_entropy_with_logits(logits, labels[rows]))
 
-    train(surrogate, surrogate_objective, n, seed + 71, surrogate_epochs, 8, 1e-3)
+    train(surrogate, surrogate_objective, rows, surrogate_epochs, 2048, 1e-3,
+          torch.randperm(n, device=device)[:4096], patience=5)
     model = FunctionStructuredCVAE(c.shape[1], x.shape[1]).to(device)
 
     def generator_objective(rows):
         return generator_loss(model, surrogate, c, x, z, bp, bc, partner, rows)
 
-    train(model, generator_objective, n, seed + 101, generator_epochs, 12, 5e-4)
-    return generate(model, surrogate, c, z, bp, bc, targets, fixed, seed + 401)
+    train(model, generator_objective, rows, generator_epochs, 2048, 5e-4,
+          torch.randperm(n, device=device)[:4096], patience=5)
+    proposal = LatentProposal(c.shape[1]).to(device)
+
+    def proposal_objective(rows):
+        _, distance, logits, _, latent = propose(
+            proposal, model, surrogate, c[rows], z[rows], bp[rows], bc[rows], fixed)
+        return proposal_loss(distance, logits, latent)
+
+    train(proposal, proposal_objective, rows, proposal_epochs, 256, 1e-5)
+    return generate(proposal, model, surrogate, c, z, bp, bc, targets, fixed)

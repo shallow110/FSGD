@@ -10,7 +10,7 @@ def standardize(y):
     return ((values - median) / scale).astype(np.float32)
 
 
-def local_geometry(x, z):
+def training_references(x, z):
     n, dim = x.shape
     neighbors = NearestNeighbors(n_neighbors=min(32, n - 1)).fit(z)
     indices = neighbors.kneighbors(return_distance=False)
@@ -26,7 +26,7 @@ def local_geometry(x, z):
         p, c = min(8, dim - rank), min(3, rank)
         preserving[i, :, :p] = u[:, rank:rank + p]
         changing[i, :, :c] = u[:, :c]
-    return preserving, changing, indices[:, 0].copy()
+    return preserving, changing, indices
 
 
 def select_targets(z, cost, feasible):

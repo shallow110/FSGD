@@ -2,7 +2,9 @@
 
 Core implementation for *Function-structured generative design of coupled physical systems*.
 
-FSGD learns to propose several designs for a requested response vector. It fits a local linear map around each training record and uses its singular vectors to separate directions that preserve responses to first order from directions that change them. A conditional variational autoencoder generates bounded designs. A frozen surrogate predicts responses and feasibility for ranking.
+FSGD learns local design directions from the 32 nearest neighbors in standardized response space. A shared neural encoder processes paired design and response differences. The network combines the mean neighbor embedding with the reference record and uses Gram¨CSchmidt orthogonalization to produce eight function-preserving and three function-optimizing directions.
+
+The geometry network learns from reference projectors computed by local least squares and singular value decomposition during training. A conditional variational autoencoder uses the learned directions to generate bounded designs. A proposal network predicts 16 latent pairs per target in one pass. A frozen surrogate ranks the candidates by response distance, feasibility and mean standardized response.
 
 ## Install and test
 
@@ -17,7 +19,7 @@ The tests use random arrays in memory. They check local bases, tied responses, i
 
 ## Run on your own training records
 
-Supply four aligned numeric arrays. Use only training records because the method fits response statistics, local bases and both networks on all supplied rows.
+Supply four aligned numeric arrays. Use training records only.
 
 | Argument | Shape | Contents |
 | --- | --- | --- |
@@ -26,7 +28,7 @@ Supply four aligned numeric arrays. Use only training records because the method
 | responses | (N, 6) | Nonnegative raw responses with total cost in column six |
 | feasible | (N,) | Binary feasibility labels, with 1 indicating feasible |
 
-Scale each input coordinate using its prescribed lower and upper bounds. Keep those bounds for converting selected designs back to physical units. Use at least four records, including one feasible record. The full neighborhood requires at least 33 records.
+Scale each input coordinate using its prescribed lower and upper bounds. Keep those bounds for converting selected designs back to physical units. Supply at least 33 records, including one feasible record, and at least 11 design coordinates.
 
 ~~~python
 from fsgd import run
@@ -36,15 +38,19 @@ for row, design, score in zip(result["target_indices"], result["designs"], resul
     print(row, design, score)
 ~~~
 
-For GPU execution, pass a supported PyTorch device such as "cuda". All training tensors and local bases must fit on that device. To hold a coordinate fixed during candidate scoring, pass a dictionary such as `fixed={0: 0.5}`. Keys are zero-based design columns and values are normalized. Training records remain unchanged.
+For GPU execution, pass a supported PyTorch device such as "cuda". All training tensors and local bases must fit on that device. To hold a coordinate fixed during proposal training and candidate scoring, pass a dictionary such as `fixed={0: 0.5}`. Keys are zero-based design columns and values are normalized. Training records remain unchanged.
 
 Each output row corresponds to one target. The dictionary also contains `distances` and `probabilities` for the selected candidates. These are surrogate predictions. Validate feasibility independently before using a design. The library writes no files.
 
-## Method and defaults
+## Training
 
-- [geometry.py](geometry.py) applies log1p and median/MAD scaling, fits least-squares maps on up to 32 nearest response neighbors and retains up to eight null-space and three leading directions. Missing directions are zero-padded. A standard deviation floor handles constant responses.
-- [models.py](models.py) defines the surrogate, two-branch generator and geometric and KL penalties. Each hidden stack has three 256-unit layers with LayerNorm and SiLU.
-- [fsgd.py](fsgd.py) trains with AdamW, batches of 1,024 and weight decay of 0.00001. The surrogate and generator use learning rates of 0.001 and 0.0005, epoch limits of 40 and 80 and patience of 8 and 12. Monitoring uses up to 4,096 fixed training rows per model and provides no independent estimate of generalization.
-- Selection starts with the lowest-cost feasible record and adds farthest points from the 1,536 lowest-cost feasible records until it reaches 12 targets or exhausts the pool. Each target receives 64 candidates with latent standard deviations of 1.0 and 0.1. The lowest score wins. The score adds Euclidean target distance, twice the predicted probability of infeasibility and 0.1 times the mean predicted standardized response.
+The geometry network uses two hidden layers of 128 units per encoder and fusion network. Training uses 90% of the reference records and selects the lowest validation projector loss on the remaining 10%. The surrogate and generator then train in sequence with the learned directions fixed. Finally, the proposal network trains through the frozen decoder and surrogate using a soft minimum of response distances, a feasibility penalty and a latent diversity term.
+
+| Stage | Batch size | Learning rate | Maximum epochs |
+| --- | --- | --- | --- |
+| Functional geometry | 512 | 0.0008 | 30 |
+| Surrogate | 2048 | 0.001 | 100 |
+| Generator | 2048 | 0.0005 | 100 |
+| Latent proposals | 256 | 0.00001 | 15 |
 
 The source code is distributed under the [MIT License](LICENSE).
